@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Creates the KMS-encrypted REPLICA S3 buckets in the replica region (us-east-1)
+  for the UnlockPatients platform.
+
+Parameters:
+  PlatformPrefix:
+    Type: String
+    Default: 'unlockpatients'
+  ClientCode:
+    Type: String
+    AllowedPattern: '^[a-z0-9]{3,10}$'
+
+Resources:
+  S3ConnectRecordingsBucketReplica:
+    Type: "AWS::S3::Bucket"
+    Properties:
+      BucketName: !Sub "${PlatformPrefix}-${ClientCode}-connect-recordings-replica"
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-replica-key-id}}' }
+      VersioningConfiguration: { Status: "Enabled" }
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode
+
+  S3TranscriptsBucketReplica:
+    Type: "AWS::S3::Bucket"
+    Properties:
+      BucketName: !Sub "${PlatformPrefix}-${ClientCode}-transcripts-replica"
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-replica-key-id}}' }
+      VersioningConfiguration: { Status: "Enabled" }
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode

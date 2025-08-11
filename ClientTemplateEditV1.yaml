@@ -1,0 +1,665 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Production-Ready Blueprint for UnlockPatients Client Onboarding.
+  This template creates a full, isolated set of AWS resources for a new client,
+  including a new Amazon Connect instance, phone number, and a custom contact flow,
+  with specific, refined Lambda triggers and circular dependency resolution.
+
+Parameters:
+  PlatformPrefix:
+    Type: String
+    Description: 'The static prefix for all resources, representing the application name.'
+    Default: 'unlockpatients'
+  ClientCode:
+    Type: String
+    Description: 'A unique, lowercase code for the new client (e.g., wkp, ntp). Used to name all resources.'
+    AllowedPattern: '^[a-z0-9]{3,10}$'
+    ConstraintDescription: 'Client code must be 3-10 lowercase letters and numbers.'
+  AssignAnyAvailableNumber:
+    Type: String
+    Description: "Set to 'true' to ignore Area Code parameters and assign any available US number. Increases success rate."
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+  PrimaryAreaCode:
+    Type: String
+    Description: "(Optional, if 'AssignAnyAvailableNumber' is false) Your desired 3-digit US area code."
+    Default: ''
+    AllowedPattern: '(^$|^[0-9]{3}$)'
+    ConstraintDescription: 'Area code must be blank or a valid 3-digit number.'
+  FallbackAreaCode:
+    Type: String
+    Description: "(Optional, if 'AssignAnyAvailableNumber' is false) A fallback area code to use."
+    Default: '629'
+    AllowedPattern: '^[0-9]{3}$'
+    ConstraintDescription: 'Please enter a valid 3-digit area code.'
+  FrontDeskPhoneNumber:
+    Type: String
+    Description: "The client's front desk phone number to transfer calls to. Must be in E.164 format (e.g., +16155551234)."
+    AllowedPattern: '^\+[1-9]\d{1,14}$'
+    ConstraintDescription: "Please enter the phone number in E.164 format, including the country code (e.g., +1...)."
+  # <-- ADDED SECTION: New parameter for optional DTMF sequence -->
+  DtmfSequence:
+    Type: String
+    Description: "(Optional) DTMF digits to send after transfer (e.g., ,1 for pause then 1). Leave blank for no DTMF."
+    Default: ''
+  SupabaseAccountId:
+    Type: String
+    Description: The main Account UUID in Supabase to associate this client's data with.
+    NoEcho: true
+
+Conditions:
+  UsePrimaryAreaCode: !Not [!Equals [!Ref PrimaryAreaCode, '']]
+  AssignAnyNumber: !Equals [!Ref AssignAnyAvailableNumber, 'true']
+  # <-- ADDED: Condition to check if a DTMF sequence was provided -->
+  HasDtmfSequence: !Not [!Equals [!Ref DtmfSequence, '']]
+
+Resources:
+  # ===================================================================
+  # == Amazon Connect Instance and Flow
+  # ===================================================================
+  ConnectInstance:
+    Type: 'AWS::Connect::Instance'
+    Properties:
+      IdentityManagementType: CONNECT_MANAGED
+      InstanceAlias: !Sub '${PlatformPrefix}-${ClientCode}'
+      Attributes:
+        InboundCalls: true
+        OutboundCalls: true
+  
+  ConnectStorageConfigRecordings:
+    Type: AWS::Connect::InstanceStorageConfig
+    Properties:
+      InstanceArn: !GetAtt ConnectInstance.Arn
+      ResourceType: CALL_RECORDINGS
+      StorageType: S3
+      S3Config:
+        BucketName: !Ref S3ConnectRecordingsBucket
+        BucketPrefix: 'recordings'
+        EncryptionConfig:
+          EncryptionType: KMS
+          KeyId: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}'
+
+  ConnectStorageConfigCTRs:
+    Type: AWS::Connect::InstanceStorageConfig
+    Properties:
+      InstanceArn: !GetAtt ConnectInstance.Arn
+      ResourceType: CONTACT_TRACE_RECORDS
+      StorageType: KINESIS_FIREHOSE
+      KinesisFirehoseConfig:
+        FirehoseArn: !GetAtt CtrFirehoseStream.Arn
+
+  # <-- MODIFIED SECTION: The entire Content property is now conditional based on the DtmfSequence parameter -->
+  BasicContactFlow:
+    Type: 'AWS::Connect::ContactFlow'
+    Properties:
+      InstanceArn: !GetAtt ConnectInstance.Arn
+      Name: !Sub '${PlatformPrefix}-${ClientCode}-MainFlow'
+      Type: 'CONTACT_FLOW'
+      Description: 'Plays a recording warning and transfers to the front desk number.'
+      Content: !If
+        - HasDtmfSequence
+        - # This is the contact flow content WITH the DTMF sequence
+          !Sub
+            - |
+              {
+                "Version": "2019-10-30",
+                "StartAction": "1d0a7034-0693-42b2-ba98-05773c73d796",
+                "Metadata": {
+                  "entryPointPosition": {"x": 40, "y": 40},
+                  "ActionMetadata": {
+                    "49ac5887-965c-4028-8be5-a575835781bc": {"position": {"x": 557.6, "y": 55.2}},
+                    "c63a0b6f-3f92-4eb2-abeb-39f2d0141ba2": {"position": {"x": 348, "y": 33.6}},
+                    "1d0a7034-0693-42b2-ba98-05773c73d796": {"position": {"x": 138.4, "y": 22.4}},
+                    "076f7985-482b-4091-b9b1-5a157bcd1eda": {"position": {"x": 787.2, "y": 80}},
+                    "824a72d9-56eb-451a-ad10-be58aba7fa21": {"position": {"x": 1012, "y": 92}}
+                  },
+                  "name": "CloudFormation Generated Flow",
+                  "description": "Plays a recording warning and transfers to the front desk number.",
+                  "type": "contactFlow",
+                  "status": "PUBLISHED"
+                },
+                "Actions": [
+                  { "Parameters": {"Text": "this call may be recorded for quality assurance purposes. If this is an emergency, please hang up and dial 911"}, "Identifier": "49ac5887-965c-4028-8be5-a575835781bc", "Type": "MessageParticipant", "Transitions": { "NextAction": "076f7985-482b-4091-b9b1-5a157bcd1eda", "Errors": [{"NextAction": "076f7985-482b-4091-b9b1-5a157bcd1eda", "ErrorType": "NoMatchingError"}] } },
+                  { "Parameters": {"RecordingBehavior": {"RecordedParticipants": ["Agent", "Customer"], "IVRRecordingBehavior": "Enabled"}}, "Identifier": "c63a0b6f-3f92-4eb2-abeb-39f2d0141ba2", "Type": "UpdateContactRecordingBehavior", "Transitions": {"NextAction": "49ac5887-965c-4028-8be5-a575835781bc"} },
+                  { "Parameters": {"FlowLoggingBehavior": "Enabled"}, "Identifier": "1d0a7034-0693-42b2-ba98-05773c73d796", "Type": "UpdateFlowLoggingBehavior", "Transitions": {"NextAction": "c63a0b6f-3f92-4eb2-abeb-39f2d0141ba2"} },
+                  { "Parameters": { "ThirdPartyPhoneNumber": "${PhoneNumberVariable}", "ThirdPartyConnectionTimeLimitSeconds": "30", "ContinueFlowExecution": "False", "ThirdPartyDTMFDigits": "${DtmfSequence}", "CallerId": { "Name": "Ad Scheduling" } }, "Identifier": "076f7985-482b-4091-b9b1-5a157bcd1eda", "Type": "TransferParticipantToThirdParty", "Transitions": { "NextAction": "824a72d9-56eb-451a-ad10-be58aba7fa21", "Errors": [{"NextAction": "824a72d9-56eb-451a-ad10-be58aba7fa21", "ErrorType": "NoMatchingError"}] } },
+                  { "Parameters": {}, "Identifier": "824a72d9-56eb-451a-ad10-be58aba7fa21", "Type": "EndFlowExecution", "Transitions": {} }
+                ]
+              }
+            - PhoneNumberVariable: !Ref FrontDeskPhoneNumber
+              DtmfSequence: !Ref DtmfSequence
+        - # This is the contact flow content WITHOUT the DTMF sequence
+          !Sub
+            - |
+              {
+                "Version": "2019-10-30",
+                "StartAction": "1d0a7034-0693-42b2-ba98-05773c73d796",
+                "Metadata": {
+                  "entryPointPosition": {"x": 40, "y": 40},
+                  "ActionMetadata": {
+                    "49ac5887-965c-4028-8be5-a575835781bc": {"position": {"x": 557.6, "y": 55.2}},
+                    "c63a0b6f-3f92-4eb2-abeb-39f2d0141ba2": {"position": {"x": 348, "y": 33.6}},
+                    "1d0a7034-0693-42b2-ba98-05773c73d796": {"position": {"x": 138.4, "y": 22.4}},
+                    "076f7985-482b-4091-b9b1-5a157bcd1eda": {"position": {"x": 787.2, "y": 80}},
+                    "824a72d9-56eb-451a-ad10-be58aba7fa21": {"position": {"x": 1012, "y": 92}}
+                  },
+                  "name": "CloudFormation Generated Flow",
+                  "description": "Plays a recording warning and transfers to the front desk number.",
+                  "type": "contactFlow",
+                  "status": "PUBLISHED"
+                },
+                "Actions": [
+                  { "Parameters": {"Text": "this call may be recorded for quality assurance purposes. If this is an emergency, please hang up and dial 911"}, "Identifier": "49ac5887-965c-4028-8be5-a575835781bc", "Type": "MessageParticipant", "Transitions": { "NextAction": "076f7985-482b-4091-b9b1-5a157bcd1eda", "Errors": [{"NextAction": "076f7985-482b-4091-b9b1-5a157bcd1eda", "ErrorType": "NoMatchingError"}] } },
+                  { "Parameters": {"RecordingBehavior": {"RecordedParticipants": ["Agent", "Customer"], "IVRRecordingBehavior": "Enabled"}}, "Identifier": "c63a0b6f-3f92-4eb2-abeb-39f2d0141ba2", "Type": "UpdateContactRecordingBehavior", "Transitions": {"NextAction": "49ac5887-965c-4028-8be5-a575835781bc"} },
+                  { "Parameters": {"FlowLoggingBehavior": "Enabled"}, "Identifier": "1d0a7034-0693-42b2-ba98-05773c73d796", "Type": "UpdateFlowLoggingBehavior", "Transitions": {"NextAction": "c63a0b6f-3f92-4eb2-abeb-39f2d0141ba2"} },
+                  { "Parameters": { "ThirdPartyPhoneNumber": "${PhoneNumberVariable}", "ThirdPartyConnectionTimeLimitSeconds": "30", "ContinueFlowExecution": "False", "CallerId": { "Name": "Ad Scheduling" } }, "Identifier": "076f7985-482b-4091-b9b1-5a157bcd1eda", "Type": "TransferParticipantToThirdParty", "Transitions": { "NextAction": "824a72d9-56eb-451a-ad10-be58aba7fa21", "Errors": [{"NextAction": "824a72d9-56eb-451a-ad10-be58aba7fa21", "ErrorType": "NoMatchingError"}] } },
+                  { "Parameters": {}, "Identifier": "824a72d9-56eb-451a-ad10-be58aba7fa21", "Type": "EndFlowExecution", "Transitions": {} }
+                ]
+              }
+            - PhoneNumberVariable: !Ref FrontDeskPhoneNumber
+
+  ConnectPhoneNumber:
+    Type: 'AWS::Connect::PhoneNumber'
+    DependsOn: 
+      - ConnectInstance
+      - ConnectStorageConfigRecordings 
+      - ConnectStorageConfigCTRs
+    Properties:
+      CountryCode: 'US'
+      Type: 'DID'
+      TargetArn: !GetAtt ConnectInstance.Arn
+      Prefix: !If
+        - AssignAnyNumber
+        - !Ref "AWS::NoValue"
+        - !If
+          - UsePrimaryAreaCode
+          - !Sub "+1${PrimaryAreaCode}"
+          - !Sub "+1${FallbackAreaCode}"
+  
+  # ===================================================================
+  # == IAM Roles and Policies
+  # ===================================================================
+  ProcessCallDataLambdaRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      RoleName: !Sub "${PlatformPrefix}-${ClientCode}-ProcessCallData-role"
+      Path: "/service-role/"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Principal: { Service: "lambda.amazonaws.com" }
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: "BedrockInvokePermissions"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action: "bedrock:InvokeModel"
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0"
+        - PolicyName: "TranscribePermissions"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action: "transcribe:StartMedicalTranscriptionJob"
+                Resource: "*"
+        - PolicyName: "DynamoDBWritePermissions"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action:
+                  - "dynamodb:PutItem"
+                  - "dynamodb:UpdateItem"
+                  - "dynamodb:GetItem"
+                  - "dynamodb:Query"
+                  - "dynamodb:Scan"
+                Resource:
+                  - !GetAtt CallStatsTable.Arn
+                  - !GetAtt CallUsersTable.Arn
+                  - !Sub "${CallStatsTable.Arn}/index/callId-index"
+        - PolicyName: "SqsPermissions"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action:
+                  - "sqs:SendMessage"
+                  - "sqs:ReceiveMessage"
+                  - "sqs:DeleteMessage"
+                  - "sqs:GetQueueAttributes"
+                Resource: !GetAtt SQSCallAnalysisQueue.Arn
+        - PolicyName: "SsmAndKmsSecretAccess"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action: "ssm:GetParameter"
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/unlockpatients/prod/*"
+              - Effect: "Allow"
+                Action: "kms:Decrypt"
+                Resource: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}'
+
+  S3AccessPolicyForProcessCallData:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "${PlatformPrefix}-${ClientCode}-ProcessCallData-S3Access"
+      Roles:
+        - !Ref ProcessCallDataLambdaRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Action: 
+              - "s3:GetObject"
+              - "s3:PutObject"
+            Resource:
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-connect-recordings/*"
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-ctr-logs/*"
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-transcripts/*"
+          - Effect: "Allow"
+            Action: "s3:ListBucket"
+            Resource: !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-transcripts"
+
+  DynamoDBtoSupabaseLambdaRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      RoleName: !Sub "${PlatformPrefix}-${ClientCode}-DynamoToSupabase-role"
+      Path: "/service-role/"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Principal: { Service: "lambda.amazonaws.com" }
+            Action: "sts:AssumeRole"
+      ManagedPolicyArns:
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - "arn:aws:iam::aws:policy/service-role/AWSLambdaDynamoDBExecutionRole"
+      Policies:
+        - PolicyName: "DynamoDBTableAccess"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action:
+                  - "dynamodb:GetItem"
+                  - "dynamodb:PutItem"
+                  - "dynamodb:UpdateItem"
+                  - "dynamodb:DeleteItem"
+                  - "dynamodb:Scan"
+                  - "dynamodb:Query"
+                Resource:
+                  - !GetAtt CallStatsTable.Arn
+                  - !GetAtt CallUsersTable.Arn
+                  - !Sub "${CallStatsTable.Arn}/index/callId-index"
+        - PolicyName: "SsmAndKmsSecretAccess"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action: "ssm:GetParameter"
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/unlockpatients/prod/*"
+              - Effect: "Allow"
+                Action: "kms:Decrypt"
+                Resource: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}'
+
+  FirehoseToS3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${PlatformPrefix}-${ClientCode}-FirehoseToS3Role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehoseS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:AbortMultipartUpload'
+                  - 's3:GetBucketLocation'
+                  - 's3:GetObject'
+                  - 's3:ListBucket'
+                  - 's3:ListBucketMultipartUploads'
+                  - 's3:PutObject'
+                Resource:
+                  - !GetAtt S3CtrLogsBucket.Arn
+                  - !Sub '${S3CtrLogsBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - 'kms:GenerateDataKey'
+                  - 'kms:Decrypt'
+                Resource: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}'
+
+  S3ReplicationRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      RoleName: !Sub "${PlatformPrefix}-${ClientCode}-s3-replication-role"
+      Path: "/"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Principal: { Service: "s3.amazonaws.com" }
+            Action: "sts:AssumeRole"
+
+  S3ReplicationPolicy:
+    Type: "AWS::IAM::Policy"
+    Properties:
+      PolicyName: !Sub "${PlatformPrefix}-${ClientCode}-s3-replication-policy"
+      Roles:
+        - !Ref S3ReplicationRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Action: ["s3:GetObjectVersionForReplication", "s3:ListBucket"]
+            Resource:
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-transcripts"
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-connect-recordings"
+          - Effect: "Allow"
+            Action: ["s3:ReplicateObject", "s3:ReplicateDelete", "s3:ReplicateTags"]
+            Resource:
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-transcripts-replica/*"
+              - !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-connect-recordings-replica/*"
+          - Effect: "Allow"
+            Action:
+              - "kms:Decrypt"
+              - "kms:Encrypt"
+            Resource:
+              - !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}'
+              - !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-replica-key-id}}'
+
+  SQSCallAnalysisQueue:
+    Type: "AWS::SQS::Queue"
+    Properties:
+      QueueName: !Sub "${PlatformPrefix}-${ClientCode}-CallAnalysisQueue"
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 95
+
+  CtrFirehoseStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub "${PlatformPrefix}-${ClientCode}-ctr-stream"
+      DeliveryStreamType: DirectPut
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt S3CtrLogsBucket.Arn
+        RoleARN: !GetAtt FirehoseToS3Role.Arn
+        BufferingHints:
+          IntervalInSeconds: 60
+          SizeInMBs: 5
+        CompressionFormat: UNCOMPRESSED
+        EncryptionConfiguration:
+          KMSEncryptionConfig:
+            AWSKMSKeyARN: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}'
+        Prefix: !Sub 'ctr/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/hour=!{timestamp:HH}/'
+        ErrorOutputPrefix: !Sub 'ctr-errors/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/hour=!{timestamp:HH}/!{firehose:error-output-type}/'
+  
+  # ===================================================================
+  # == S3 Buckets
+  # ===================================================================
+  S3ConnectRecordingsBucket:
+    Type: "AWS::S3::Bucket"
+    DependsOn: LambdaS3PermissionForRecordings
+    Properties:
+      BucketName: !Sub "${PlatformPrefix}-${ClientCode}-connect-recordings"
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}' }
+      VersioningConfiguration: { Status: "Enabled" }
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ProcessCallDataLambda.Arn
+      ReplicationConfiguration:
+        Role: !GetAtt S3ReplicationRole.Arn
+        Rules:
+          - Status: "Enabled"
+            Id: !Sub "CRR-${ClientCode}-recordings-to-east"
+            Destination:
+              Bucket: !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-connect-recordings-replica"
+              EncryptionConfiguration: { ReplicaKmsKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-replica-key-id}}' }
+            SourceSelectionCriteria:
+              SseKmsEncryptedObjects:
+                Status: Enabled
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode
+
+  S3TranscriptsBucket:
+    Type: "AWS::S3::Bucket"
+    Properties:
+      BucketName: !Sub "${PlatformPrefix}-${ClientCode}-transcripts"
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}' }
+      VersioningConfiguration: { Status: "Enabled" }
+      ReplicationConfiguration:
+        Role: !GetAtt S3ReplicationRole.Arn
+        Rules:
+          - Status: "Enabled"
+            Id: !Sub "CRR-${ClientCode}-transcripts-to-east"
+            Destination:
+              Bucket: !Sub "arn:aws:s3:::${PlatformPrefix}-${ClientCode}-transcripts-replica"
+              EncryptionConfiguration: { ReplicaKmsKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-replica-key-id}}' }
+            SourceSelectionCriteria:
+              SseKmsEncryptedObjects:
+                Status: Enabled
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode
+
+  S3CtrLogsBucket:
+    Type: "AWS::S3::Bucket"
+    DependsOn: LambdaS3PermissionForCtr
+    Properties:
+      BucketName: !Sub "${PlatformPrefix}-${ClientCode}-ctr-logs"
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}' }
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ProcessCallDataLambda.Arn
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode
+
+  # ===================================================================
+  # == Lambda Functions and Permissions
+  # ===================================================================
+  ProcessCallDataLambda:
+    Type: "AWS::Lambda::Function"
+    Properties:
+      FunctionName: !Sub "${PlatformPrefix}-${ClientCode}-ProcessCallData"
+      Description: !Sub "Processes call recordings and CTR logs for client ${ClientCode}."
+      Handler: "index.handler"
+      Role: !GetAtt ProcessCallDataLambdaRole.Arn
+      Runtime: "nodejs20.x"
+      Timeout: 90
+      MemorySize: 512
+      VpcConfig:
+        SecurityGroupIds: [ !Sub '{{resolve:ssm:/unlockpatients/prod/networking/process-call-data-sg-id}}' ]
+        SubnetIds: !Split [',', !Sub '{{resolve:ssm:/unlockpatients/prod/networking/private-subnet-ids}}']
+      Code:
+        S3Bucket: !Sub '{{resolve:ssm:/unlockpatients/prod/lambda/code-s3-bucket}}'
+        S3Key: !Sub '{{resolve:ssm:/unlockpatients/prod/lambda/process-call-data-s3-key}}'
+      Environment:
+        Variables:
+          SQS_QUEUE_NAME: !Sub "${PlatformPrefix}-${ClientCode}-CallAnalysisQueue"
+          SLACK_BOT_TOKEN_NAME: '/unlockpatients/prod/slack/bot-token'
+          SLACK_CHANNEL_ID: "C08BRH008KH"
+          CALL_STATS_TABLE_NAME: !Sub "${PlatformPrefix}-${ClientCode}-CallStats"
+          CALL_USERS_TABLE_NAME: !Sub "${PlatformPrefix}-${ClientCode}-CallUsers"
+          CONNECT_RECORDINGS_BUCKET_NAME: !Sub "${PlatformPrefix}-${ClientCode}-connect-recordings"
+          TRANSCRIPTS_BUCKET_NAME: !Sub "${PlatformPrefix}-${ClientCode}-transcripts"
+          CTR_LOGS_BUCKET_NAME: !Sub "${PlatformPrefix}-${ClientCode}-ctr-logs"
+      Layers:
+        - !Sub "arn:aws:lambda:${AWS::Region}:314146331828:layer:ffmpeg-layer:1"
+
+  DynamoDBtoSupabaseLambda:
+    Type: "AWS::Lambda::Function"
+    Properties:
+      FunctionName: !Sub "${PlatformPrefix}-${ClientCode}-DynamoToSupabase"
+      Description: !Sub "Syncs DynamoDB changes for client ${ClientCode} to Supabase."
+      Handler: "index.handler"
+      Role: !GetAtt DynamoDBtoSupabaseLambdaRole.Arn
+      Runtime: "nodejs20.x"
+      Timeout: 30
+      MemorySize: 128
+      VpcConfig:
+        SecurityGroupIds: [ !Sub '{{resolve:ssm:/unlockpatients/prod/networking/dynamo-to-supabase-sg-id}}' ]
+        SubnetIds: !Split [',', !Sub '{{resolve:ssm:/unlockpatients/prod/networking/private-subnet-ids}}']
+      Code:
+        S3Bucket: !Sub '{{resolve:ssm:/unlockpatients/prod/lambda/code-s3-bucket}}'
+        S3Key: !Sub '{{resolve:ssm:/unlockpatients/prod/lambda/dynamo-to-supabase-s3-key}}'
+      Environment:
+        Variables:
+          SUPABASE_URL_NAME: '/unlockpatients/prod/supabase/url'
+          SUPABASE_KEY_NAME: '/unlockpatients/prod/supabase/key'
+          SUPABASE_ACCOUNT_ID: !Ref SupabaseAccountId
+          CLIENT_CODE: !Ref ClientCode
+          CALL_STATS_TABLE_NAME: !Sub "${PlatformPrefix}-${ClientCode}-CallStats"
+          CALL_USERS_TABLE_NAME: !Sub "${PlatformPrefix}-${ClientCode}-CallUsers"
+
+  LambdaPermissionForConnect:
+    Type: "AWS::Lambda::Permission"
+    Properties:
+      FunctionName: !GetAtt ProcessCallDataLambda.Arn
+      Action: "lambda:InvokeFunction"
+      Principal: "connect.amazonaws.com"
+      SourceArn: !GetAtt ConnectInstance.Arn
+  
+  LambdaS3PermissionForRecordings:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ProcessCallDataLambda.Arn
+      Action: "lambda:InvokeFunction"
+      Principal: "s3.amazonaws.com"
+      SourceArn: !Sub "arn:${AWS::Partition}:s3:::${PlatformPrefix}-${ClientCode}-connect-recordings"
+      SourceAccount: !Ref AWS::AccountId
+  
+  LambdaS3PermissionForCtr:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ProcessCallDataLambda.Arn
+      Action: "lambda:InvokeFunction"
+      Principal: "s3.amazonaws.com"
+      SourceArn: !Sub "arn:${AWS::Partition}:s3:::${PlatformPrefix}-${ClientCode}-ctr-logs"
+      SourceAccount: !Ref AWS::AccountId
+
+  # ===================================================================
+  # == Lambda Event Source Mappings (Triggers)
+  # ===================================================================
+  SqsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt SQSCallAnalysisQueue.Arn
+      FunctionName: !GetAtt ProcessCallDataLambda.Arn
+      Enabled: true
+      BatchSize: 10
+
+  DynamoEventSourceMappingStats:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt CallStatsTable.StreamArn
+      FunctionName: !GetAtt DynamoDBtoSupabaseLambda.Arn
+      Enabled: true
+      StartingPosition: LATEST
+      BatchSize: 100
+
+  # ===================================================================
+  # == DynamoDB Tables
+  # ===================================================================
+  CallStatsTable:
+    Type: "AWS::DynamoDB::Table"
+    Properties:
+      TableName: !Sub "${PlatformPrefix}-${ClientCode}-CallStats"
+      BillingMode: "PAY_PER_REQUEST"
+      DeletionProtectionEnabled: true
+      AttributeDefinitions:
+        - { AttributeName: "PhoneNumber", AttributeType: "S" }
+        - { AttributeName: "FirstContact", AttributeType: "S" }
+        - { AttributeName: "callId", AttributeType: "S" }
+      KeySchema:
+        - { AttributeName: "PhoneNumber", KeyType: "HASH" }
+        - { AttributeName: "FirstContact", KeyType: "RANGE" }
+      GlobalSecondaryIndexes:
+        - IndexName: "callId-index"
+          Projection: { ProjectionType: "ALL" }
+          KeySchema:
+            - { AttributeName: "callId", KeyType: "HASH" }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      StreamSpecification: { StreamViewType: "NEW_AND_OLD_IMAGES" }
+      SSESpecification: { SSEEnabled: true, SSEType: "KMS", KMSMasterKeyId: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}' }
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode
+
+  CallUsersTable:
+    Type: "AWS::DynamoDB::Table"
+    Properties:
+      TableName: !Sub "${PlatformPrefix}-${ClientCode}-CallUsers"
+      BillingMode: "PAY_PER_REQUEST"
+      DeletionProtectionEnabled: true
+      AttributeDefinitions:
+        - { AttributeName: "PhoneNumber", AttributeType: "S" }
+        - { AttributeName: "UserID", AttributeType: "N" }
+      KeySchema:
+        - { AttributeName: "PhoneNumber", KeyType: "HASH" }
+        - { AttributeName: "UserID", KeyType: "RANGE" }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      StreamSpecification: { StreamViewType: "NEW_AND_OLD_IMAGES" }
+      SSESpecification: { SSEEnabled: true, SSEType: "KMS", KMSMasterKeyId: !Sub '{{resolve:ssm:/unlockpatients/prod/kms/central-key-arn}}' }
+      Tags:
+        - Key: "ClientCode"
+          Value: !Ref ClientCode
+
+Outputs:
+  ClientCode:
+    Description: "The unique code for the deployed client."
+    Value: !Ref ClientCode
+  ProcessCallDataLambdaArn:
+    Description: "ARN of the ProcessCallData Lambda function."
+    Value: !GetAtt ProcessCallDataLambda.Arn
+  DynamoDBtoSupabaseLambdaArn:
+    Description: "ARN of the DynamoDB-to-Supabase Lambda function."
+    Value: !GetAtt DynamoDBtoSupabaseLambda.Arn
+  ConnectInstanceId:
+    Description: "ID of the newly created Amazon Connect instance."
+    Value: !Ref ConnectInstance
+  ClaimedPhoneNumber:
+    Description: "The phone number claimed and associated with the contact flow."
+    Value: !GetAtt ConnectPhoneNumber.Address
+  CallStatsTableName:
+    Description: "Name of the CallStats DynamoDB table."
+    Value: !Ref CallStatsTable
+  CallUsersTableName:
+    Description: "Name of the CallUsers DynamoDB table."
+    Value: !Ref CallUsersTable
+  ConnectRecordingsBucketName:
+    Description: "Name of the S3 bucket for Amazon Connect call recordings."
+    Value: !Ref S3ConnectRecordingsBucket
+  TranscriptsBucketName:
+    Description: "Name of the S3 bucket for call transcripts."
+    Value: !Ref S3TranscriptsBucket
+  CtrLogsBucketName:
+    Description: "Name of the S3 bucket for Contact Trace Record (CTR) logs."
+    Value: !Ref S3CtrLogsBucket
+  CallAnalysisSqsUrl:
+    Description: "URL of the SQS queue for call analysis."
+    Value: !Ref SQSCallAnalysisQueue
